@@ -574,7 +574,7 @@ if user_input:
         else:
             message = {
                 "role": "assistant",
-                "content": "تعذّر توليد الصورة؛ لم تُنشأ أي صورة.\n\n" + generation_error,
+                "content": generation_error,
             }
         st.session_state.messages.append(message)
         render_message(message, len(st.session_state.messages) - 1)

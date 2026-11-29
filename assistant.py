@@ -70,6 +70,13 @@ IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "dall-e-3")
 POLLINATIONS_URL = os.environ.get(
     "MDL_IMAGE_FALLBACK_URL", "https://image.pollinations.ai/prompt/"
 )
+TRANSLATE_URL = os.environ.get(
+    "MDL_TRANSLATE_URL", "https://api.mymemory.translated.net/get"
+)
+TRANSLATE_TIMEOUT = float(os.environ.get("MDL_TRANSLATE_TIMEOUT", "5"))
+IMAGE_FAILURE_MESSAGE = (
+    "تعذّر توليد الصورة حالياً. حاول مرة أخرى لاحقاً أو جرّب وصفاً آخر."
+)
 IP_HEADER_NAMES = (
     "X-Forwarded-For",
     "X-Real-IP",
@@ -1090,9 +1097,87 @@ _IMAGE_PREFIXES = (
 )
 
 
+_AR_EN = {
+    "قطة": "cat",
+    "قط": "cat",
+    "كلب": "dog",
+    "سيارة": "car",
+    "منزل": "house",
+    "بيت": "house",
+    "شمس": "sun",
+    "قمر": "moon",
+    "جبل": "mountain",
+    "بحر": "sea",
+    "شجرة": "tree",
+    "وردة": "flower",
+    "زهرة": "flower",
+    "رجل": "man",
+    "امرأة": "woman",
+    "طفلة": "girl",
+    "طفل": "child",
+    "أطفال": "children",
+    "مدينة": "city",
+    "سماء": "sky",
+    "ليل": "night",
+    "نهار": "day",
+    "كتاب": "book",
+    "كرسي": "chair",
+    "طاولة": "table",
+    "حاسوب": "computer",
+    "هاتف": "phone",
+    "طائرة": "plane",
+    "قطار": "train",
+    "ذهب": "gold",
+    "فضة": "silver",
+    "أحمر": "red",
+    "أزرق": "blue",
+    "أخضر": "green",
+    "أصفر": "yellow",
+    "أسود": "black",
+    "أبيض": "white",
+    "في": "in",
+    "على": "on",
+    "مع": "with",
+    "تحت": "under",
+    "فوق": "above",
+    "أمام": "in front of",
+    "خلف": "behind",
+    "بجانب": "next to",
+    "من": "from",
+    "إلى": "to",
+}
+
+
 def wants_image(query):
     text = " ".join(str(query or "").split())
     return bool(text) and bool(_IMAGE_PATTERN.search(text))
+
+
+def _contains_arabic(text):
+    return bool(re.search(r"[\u0600-\u06FF]", text))
+
+
+def translate_description(text):
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned or not _contains_arabic(cleaned):
+        return cleaned
+    try:
+        query = urllib.parse.urlencode({"q": cleaned, "langpair": "ar|en"})
+        request = urllib.request.Request(
+            f"{TRANSLATE_URL}?{query}",
+            headers={"User-Agent": "MDL-Assistant/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=TRANSLATE_TIMEOUT) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        translated = str(
+            ((payload.get("responseData") or {}).get("translatedText") or "")
+        ).strip()
+        translated = html.unescape(translated)
+        if translated and not _contains_arabic(translated):
+            return translated
+    except Exception:
+        pass
+    return " ".join(_AR_EN.get(word.casefold(), word) for word in cleaned.split())
 
 
 def build_image_prompt(query, location=None):
@@ -1102,11 +1187,7 @@ def build_image_prompt(query, location=None):
         if lowered.startswith(prefix.casefold()):
             text = text[len(prefix) :].strip(" :،,.-")
             break
-    description = text or "a clean, detailed illustration"
-    return (
-        f"{description}, highly detailed, coherent composition, "
-        "soft natural lighting, sharp focus, no text or watermark"
-    )
+    return translate_description(text)
 
 
 build_image_ = build_image_prompt
@@ -1116,9 +1197,7 @@ def _openai_image(config, prompt):
     try:
         from openai import OpenAI
     except ImportError:
-        raise ImageGenerationError(
-            "حزمة openai غير مثبتة؛ نفّذ: python -m pip install -r requirements.txt"
-        ) from None
+        raise ImageGenerationError(IMAGE_FAILURE_MESSAGE) from None
     try:
         client = OpenAI(
             api_key=config["api_key"],
@@ -1147,10 +1226,8 @@ def _openai_image(config, prompt):
                     config["provider"],
                 )
     except Exception as error:
-        raise ImageGenerationError(
-            f"تعذّر التوليد عبر {config['provider']}: {_api_error_text(error)}"
-        ) from error
-    raise ImageGenerationError("لم يُرجع مزوّد الصور بيانات صالحة.")
+        raise ImageGenerationError(IMAGE_FAILURE_MESSAGE) from error
+    raise ImageGenerationError(IMAGE_FAILURE_MESSAGE)
 
 
 def _pollinations_image(prompt):
@@ -1160,7 +1237,6 @@ def _pollinations_image(prompt):
             "height": 1024,
             "seed": int(time.time()) % 1000000,
             "nologo": "true",
-            "enhance": "true",
         }
     )
     url = (
@@ -1175,34 +1251,29 @@ def _pollinations_image(prompt):
             data = response.read()
             mime = response.headers.get_content_type() or "image/png"
     except Exception as error:
-        raise ImageGenerationError(
-            f"تعذّر التوليد عبر الخدمة المجانية: {type(error).__name__}: {error}"
-        ) from error
+        raise ImageGenerationError(IMAGE_FAILURE_MESSAGE) from error
     if len(data) < 1024 or not mime.startswith("image/"):
-        raise ImageGenerationError("لم تُرجع خدمة الصور صورة صالحة.")
+        raise ImageGenerationError(IMAGE_FAILURE_MESSAGE)
     return data, mime, "Pollinations"
 
 
 def generate_image(prompt, location=None):
     text = " ".join(str(prompt or "").split())
     if not text:
-        raise ImageGenerationError("وصف الصورة فارغ؛ لم يُنشأ أي صورة.")
-    errors = []
+        raise ImageGenerationError("لم تُقدّم وصفاً للصورة؛ لم تُنشأ أي صورة.")
     config = cloud_config()
     if config and config["provider"] == "OpenAI-compatible":
         try:
             data, mime, source = _openai_image(config, text)
             return {"image": data, "mime": mime, "source": source, "prompt": text}
-        except ImageGenerationError as error:
-            errors.append(str(error))
-    else:
-        errors.append("لا يوجد مفتاح OpenAI لتوليد الصور؛ جرّبت الخدمة المجانية.")
+        except ImageGenerationError:
+            pass
     try:
         data, mime, source = _pollinations_image(text)
         return {"image": data, "mime": mime, "source": source, "prompt": text}
-    except ImageGenerationError as error:
-        errors.append(str(error))
-    raise ImageGenerationError("تعذّر توليد الصورة: " + "؛ ".join(errors))
+    except ImageGenerationError:
+        pass
+    raise ImageGenerationError(IMAGE_FAILURE_MESSAGE)
 
 
 def fetch_installed_models():
