@@ -131,7 +131,7 @@ FORMAT_RULE = (
 
 _PRESET_PROMPTS = {
     "مساعد عام": (
-        "أنت مساعد MDL الذكي، تتحدث العربية الفصحى الحديثة بأسلوب طبيعي واضح "
+        "أنت مساعد ALAN. ai الذكي، تتحدث العربية الفصحى الحديثة بأسلوب طبيعي واضح "
         "ومهني وموجز. قدم إجابة دقيقة مباشرة، وإن لم تعرف الجواب فقل ذلك بدلاً "
         "من التخمين."
     ),
@@ -557,7 +557,7 @@ def _fetch_location_source(ip, source, timeout=None):
         url = f"{IPAPI_CO_URL.rstrip('/')}/{ip}/json/"
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "MDL-Assistant/1.0", "Accept": "application/json"},
+        headers={"User-Agent": "ALAN-ai/1.0", "Accept": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -716,7 +716,7 @@ def _fetch_reverse_source(lat, lon, source, timeout=None):
         )
         url = f"{NOMINATIM_URL.rstrip('/')}?{query}"
     request = urllib.request.Request(
-        url, headers={"User-Agent": "MDL-Assistant/1.0 (browser geolocation)"}
+        url, headers={"User-Agent": "ALAN-ai/1.0 (browser geolocation)"}
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -928,7 +928,7 @@ def _search_news_rss(query, max_results, country_code):
     try:
         request = urllib.request.Request(
             f"https://news.google.com/rss/search?{params}",
-            headers={"User-Agent": "Mozilla/5.0 (compatible; MDL-Assistant/1.0)"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ALAN-ai/1.0)"},
         )
         with urllib.request.urlopen(request, timeout=6) as response:
             root = ET.fromstring(response.read())
@@ -1165,7 +1165,7 @@ def translate_description(text):
         query = urllib.parse.urlencode({"q": cleaned, "langpair": "ar|en"})
         request = urllib.request.Request(
             f"{TRANSLATE_URL}?{query}",
-            headers={"User-Agent": "MDL-Assistant/1.0"},
+            headers={"User-Agent": "ALAN-ai/1.0"},
         )
         with urllib.request.urlopen(request, timeout=TRANSLATE_TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -1217,7 +1217,7 @@ def _openai_image(config, prompt):
         url = getattr(item, "url", None)
         if url:
             request = urllib.request.Request(
-                url, headers={"User-Agent": "MDL-Assistant/1.0"}
+                url, headers={"User-Agent": "ALAN-ai/1.0"}
             )
             with urllib.request.urlopen(request, timeout=IMAGE_TIMEOUT) as result:
                 return (
@@ -1245,7 +1245,7 @@ def _pollinations_image(prompt):
     )
     try:
         request = urllib.request.Request(
-            url, headers={"User-Agent": "MDL-Assistant/1.0"}
+            url, headers={"User-Agent": "ALAN-ai/1.0"}
         )
         with urllib.request.urlopen(request, timeout=IMAGE_TIMEOUT) as response:
             data = response.read()
@@ -1592,11 +1592,11 @@ def main():
     if cloud:
         models, error = [], None
         active_model = cloud["model"]
-        print(f"AI Assistant ({cloud['provider']} API, model: {active_model})")
+        print(f"ALAN. ai ({cloud['provider']} API, model: {active_model})")
     else:
         models, error = fetch_installed_models()
         active_model = choose_default_model(models)
-        print(f"AI Assistant (model: {active_model})")
+        print(f"ALAN. ai (model: {active_model})")
         if error:
             print(f"Note: {error}")
     location = detect_location()

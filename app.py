@@ -27,7 +27,7 @@ from assistant import (
 )
 
 st.set_page_config(
-    page_title="MDL",
+    page_title="ALAN. ai",
     layout="centered",
     initial_sidebar_state="collapsed",
 )
@@ -90,6 +90,11 @@ APP_CSS = """
     line-height: 1.9;
     overflow-wrap: break-word;
     word-break: normal;
+  }
+  [data-testid="stChatMessage"] .stCaption {
+    color: var(--mdl-muted) !important;
+    font-size: .75rem !important;
+    margin: 0 0 .25rem !important;
   }
   [data-testid="stChatMessageContent"] p { margin: 0 0 .5rem; }
   [data-testid="stChatMessageContent"] p:last-child { margin-bottom: 0; }
@@ -286,7 +291,10 @@ def browser_location_button(key=None):
 
 
 def render_message(message, key_suffix):
-    with st.chat_message(message["role"]):
+    role = message["role"]
+    label = "ALAN. ai" if role == "assistant" else "أنت"
+    with st.chat_message(role):
+        st.caption(label)
         if message.get("content"):
             st.markdown(message["content"])
         if message.get("image"):
@@ -300,7 +308,7 @@ def render_message(message, key_suffix):
             st.download_button(
                 "تحميل الصورة",
                 data=message["image"],
-                file_name=f"mdl-image-{key_suffix}{extension}",
+                file_name=f"alan-image-{key_suffix}{extension}",
                 mime=mime,
                 key=f"download_image_{key_suffix}",
             )
@@ -353,7 +361,7 @@ def show_location_prompt():
     st.session_state["location_prompt_seen"] = False
 
 with st.sidebar:
-    st.subheader("MDL", icon=":material/auto_awesome:")
+    st.subheader("ALAN. ai")
     st.button(
         "محادثة جديدة",
         type="primary",
@@ -495,7 +503,7 @@ welcome = st.container()
 
 if not st.session_state.messages:
     with welcome:
-        st.title("MDL", icon=":material/auto_awesome:")
+        st.title("ALAN. ai")
         st.caption("مساعدك الذكي بالعربية")
 
 show_location_card = (
@@ -548,6 +556,7 @@ if user_input:
     welcome.empty()
     st.session_state.messages.append({"role": "user", "content": user_input})
     with st.chat_message("user"):
+        st.caption("أنت")
         st.markdown(user_input)
 
     image_handled = False
