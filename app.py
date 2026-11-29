@@ -15,6 +15,7 @@ from assistant import (
     is_cloud_configured,
     location_from_coordinates,
     location_label,
+    location_needs_prompt,
     needs_live_search,
     parse_manual_location,
     search_web,
@@ -168,11 +169,27 @@ APP_CSS = """
   }
   [data-testid="stChatInput"] textarea::placeholder { color: var(--mdl-muted); }
 
+  .st-key-location_prompt_card {
+    background: var(--mdl-surface) !important;
+    border: 1px solid rgba(106, 155, 255, .32) !important;
+    border-radius: 18px !important;
+    padding: 1rem 1.1rem !important;
+    margin: .8rem 0 1rem !important;
+  }
+  .st-key-location_prompt_card h1,
+  .st-key-location_prompt_card h2,
+  .st-key-location_prompt_card h3 { margin-top: 0 !important; }
+
+  @media (max-width: 1024px) {
+    .block-container { max-width: 760px; }
+    .st-key-location_prompt_card { padding: .85rem !important; }
+  }
   @media (max-width: 640px) {
-    .block-container { padding-left: .8rem; padding-right: .8rem; }
+    .block-container { max-width: 100%; padding-left: .8rem; padding-right: .8rem; }
     [data-testid="stChatMessage"] { max-width: 100%; }
     [data-testid="stChatMessageContent"] { font-size: .94rem; }
     [data-testid="stChatMessageContent"] table { display: block; overflow-x: auto; }
+    .st-key-location_prompt_card { margin: .6rem 0 !important; padding: .75rem !important; }
   }
 </style>
 """
@@ -252,8 +269,8 @@ _GEO_COMPONENT = st.components.v2.component(
 )
 
 
-def browser_location_button():
-    return _GEO_COMPONENT(on_location_change=lambda: None)
+def browser_location_button(key=None):
+    return _GEO_COMPONENT(key=key, on_location_change=lambda: None)
 
 
 @st.cache_data(ttl=30)
@@ -283,6 +300,24 @@ def start_new_chat():
 st.session_state.setdefault("messages", [])
 st.session_state.setdefault("work_mode", DEFAULT_MODE)
 st.session_state.setdefault("system_prompt", PRESETS[DEFAULT_MODE])
+st.session_state.setdefault("location_declined", False)
+st.session_state.setdefault("location_prompt_seen", False)
+st.session_state.setdefault("manual_location", None)
+st.session_state.setdefault("geo_location", None)
+st.session_state.setdefault("location_source", "auto")
+st.session_state.setdefault("geo_status", "")
+st.session_state.setdefault("loc_quick_widget", "")
+use_location = True
+
+
+def skip_location_prompt():
+    st.session_state["location_declined"] = True
+    st.session_state["location_prompt_seen"] = True
+
+
+def show_location_prompt():
+    st.session_state["location_declined"] = False
+    st.session_state["location_prompt_seen"] = False
 
 with st.sidebar:
     st.subheader("MDL", icon=":material/auto_awesome:")
@@ -294,21 +329,6 @@ with st.sidebar:
         on_click=start_new_chat,
         key="new_chat",
     )
-    st.toggle(
-        "بحث حي في الإنترنت",
-        value=True,
-        key="live_search",
-    )
-    use_location = st.toggle(
-        "استخدام موقعي التقريبي",
-        value=True,
-        key="use_location",
-    )
-    st.session_state.setdefault("manual_location", None)
-    st.session_state.setdefault("geo_location", None)
-    st.session_state.setdefault("location_source", "auto")
-    st.session_state.setdefault("geo_status", "")
-    st.session_state.setdefault("loc_quick_widget", "")
     if st.session_state["manual_location"] and not st.session_state["loc_quick_widget"]:
         st.session_state["loc_quick_widget"] = location_label(
             st.session_state["manual_location"]
@@ -336,81 +356,63 @@ with st.sidebar:
 
         return apply
 
-    if use_location:
-        geo_result = browser_location_button()
-        payload = getattr(geo_result, "location", None)
-        if isinstance(payload, dict) and payload:
-            if payload.get("error"):
-                st.session_state["geo_status"] = str(payload["error"])
-            elif "lat" in payload and "lon" in payload:
-                found = location_from_coordinates(
-                    payload["lat"], payload["lon"], payload.get("accuracy")
-                )
-                if found and not found["uncertain"]:
-                    st.session_state["geo_location"] = found
-                    st.session_state["location_source"] = "browser"
-                    st.session_state["geo_status"] = ""
-                else:
-                    st.session_state["geo_status"] = (
-                        "تعذّر تأكيد البلد والمدينة من إحداثيات المتصفح؛ "
-                        "استخدم التحديد اليدوي."
-                    )
-            st.rerun()
-        if st.session_state["geo_status"]:
-            st.caption(st.session_state["geo_status"])
+    choice = st.session_state["location_source"]
+    if choice == "manual" and st.session_state["manual_location"]:
+        location = st.session_state["manual_location"]
+    elif choice == "browser" and st.session_state["geo_location"]:
+        location = st.session_state["geo_location"]
+    else:
+        location = user_location(client_ip_from_headers())
+    source_labels = {"manual": "يدوي", "browser": "من المتصفح", "auto": "تلقائي"}
 
-    location = None
-    if use_location:
-        choice = st.session_state["location_source"]
-        if choice == "manual" and st.session_state["manual_location"]:
-            location = st.session_state["manual_location"]
-        elif choice == "browser" and st.session_state["geo_location"]:
-            location = st.session_state["geo_location"]
-        else:
-            location = user_location(client_ip_from_headers())
-        source_labels = {"manual": "يدوي", "browser": "من المتصفح", "auto": "تلقائي"}
+    with st.expander("الموقع", expanded=False):
         st.caption(
-            f"موقعك التقريبي ({source_labels.get(choice, 'تلقائي')}): "
+            f"الحالة ({source_labels.get(choice, 'تلقائي')}): "
             f"{location_label(location)}"
         )
         if location and location.get("note"):
             st.caption(location["note"])
-        with st.expander("تعديل الموقع بسرعة", expanded=False):
-            st.caption("اكتب «المدينة، البلد» أو البلد وحده؛ يُحفظ للجلسة الحالية.")
-            st.text_input(
-                "الموقع",
-                key="loc_quick_widget",
-                placeholder="مثال: الدوحة، قطر",
-                label_visibility="collapsed",
-            )
-            st.button(
-                "اعتماد الموقع",
-                width="stretch",
-                key="apply_location",
-                on_click=apply_quick_location,
-            )
-            st.caption("أو اختر سريعاً:")
-            presets = (
-                ("الدوحة", "الدوحة، قطر"),
-                ("الرياض", "الرياض، السعودية"),
-                ("القاهرة", "القاهرة، مصر"),
-                ("دبي", "دبي، الإمارات"),
-            )
-            for column, (label, value) in zip(st.columns(4), presets):
-                with column:
-                    st.button(
-                        label,
-                        width="stretch",
-                        key=f"preset_{label}",
-                        on_click=preset_location(value),
-                    )
-            st.button(
-                "العودة للتلقائي",
-                width="stretch",
-                key="reset_location",
-                disabled=st.session_state["location_source"] == "auto",
-                on_click=reset_location,
-            )
+        st.caption("اكتب «المدينة، البلد» أو البلد وحده؛ يُحفظ للجلسة الحالية.")
+        st.text_input(
+            "الموقع",
+            key="loc_quick_widget",
+            placeholder="مثال: الدوحة، قطر",
+            label_visibility="collapsed",
+        )
+        st.button(
+            "اعتماد الموقع",
+            width="stretch",
+            key="apply_location",
+            on_click=apply_quick_location,
+        )
+        st.caption("أو اختر سريعاً:")
+        presets = (
+            ("الدوحة", "الدوحة، قطر"),
+            ("الرياض", "الرياض، السعودية"),
+            ("القاهرة", "القاهرة، مصر"),
+            ("دبي", "دبي، الإمارات"),
+        )
+        for column, (label, value) in zip(st.columns(4), presets):
+            with column:
+                st.button(
+                    label,
+                    width="stretch",
+                    key=f"preset_{label}",
+                    on_click=preset_location(value),
+                )
+        st.button(
+            "تفعيل موقع المتصفح",
+            width="stretch",
+            key="show_location_prompt_btn",
+            on_click=show_location_prompt,
+        )
+        st.button(
+            "العودة للتلقائي",
+            width="stretch",
+            key="reset_location",
+            disabled=choice == "auto",
+            on_click=reset_location,
+        )
 
     with st.expander("الإعدادات", expanded=False):
         use_cloud = is_cloud_configured()
@@ -463,6 +465,47 @@ if not st.session_state.messages:
         st.title("MDL", icon=":material/auto_awesome:")
         st.caption("مساعدك الذكي بالعربية")
 
+show_location_card = (
+    use_location
+    and not st.session_state["location_declined"]
+    and st.session_state["location_source"] == "auto"
+    and location_needs_prompt(location)
+)
+if show_location_card:
+    with st.container(border=True, key="location_prompt_card"):
+        st.subheader("تفعيل موقعك؟")
+        st.caption(
+            "السماح للمتصفح بتحديد موقعك يجعل الوقت ومواقيت الصلاة والعملة "
+            "والأسعار والأخبار أقرب إلى بلدك، ويمكنك المتابعة بدون تفعيل."
+        )
+        geo_result = browser_location_button(key="geo_main")
+        payload = getattr(geo_result, "location", None)
+        if isinstance(payload, dict) and payload:
+            if payload.get("error"):
+                st.session_state["geo_status"] = str(payload["error"])
+            elif "lat" in payload and "lon" in payload:
+                found = location_from_coordinates(
+                    payload["lat"], payload["lon"], payload.get("accuracy")
+                )
+                if found and not found["uncertain"]:
+                    st.session_state["geo_location"] = found
+                    st.session_state["location_source"] = "browser"
+                    st.session_state["geo_status"] = ""
+                else:
+                    st.session_state["geo_status"] = (
+                        "تعذّر تأكيد البلد والمدينة من إحداثيات المتصفح؛ "
+                        "استخدم التحديد اليدوي من القائمة الجانبية."
+                    )
+            st.rerun()
+        if st.session_state["geo_status"]:
+            st.caption(st.session_state["geo_status"])
+        st.button(
+            "متابعة بدون تفعيل",
+            width="stretch",
+            key="skip_location",
+            on_click=skip_location_prompt,
+        )
+
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
@@ -480,7 +523,7 @@ if user_input:
     ] + st.session_state.messages
 
     search_context = ""
-    if st.session_state.get("live_search", True) and needs_live_search(user_input):
+    if needs_live_search(user_input):
         with st.spinner("جاري البحث..."):
             found, search_error = search_web(user_input, location=location)
         if search_error:

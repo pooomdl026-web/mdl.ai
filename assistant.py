@@ -794,6 +794,10 @@ def location_from_coordinates(latitude, longitude, accuracy=None):
     return location
 
 
+def location_needs_prompt(location):
+    return not location or bool(location.get("uncertain"))
+
+
 def location_label(location):
     if not location or location.get("uncertain"):
         return "الموقع غير مؤكد حالياً"
