@@ -8,9 +8,12 @@ from assistant import (
     choose_default_model,
     cloud_model_name,
     cloud_provider_label,
+    detect_location,
     fetch_installed_models,
     format_search_context,
     is_cloud_configured,
+    location_label,
+    needs_live_search,
     search_web,
     send_message,
     verify_cloud_config,
@@ -165,6 +168,11 @@ def cloud_diagnostics():
     return verify_cloud_config()
 
 
+@st.cache_data(ttl="1h")
+def user_location():
+    return detect_location()
+
+
 def apply_preset():
     st.session_state["system_prompt"] = PRESETS[st.session_state["work_mode"]]
 
@@ -194,6 +202,18 @@ with st.sidebar:
         value=True,
         key="live_search",
     )
+    use_location = st.toggle(
+        "استخدام موقعي التقريبي",
+        value=True,
+        key="use_location",
+    )
+    location = user_location() if use_location else None
+    if use_location:
+        st.caption(
+            f"موقعك التقريبي: {location_label(location)}"
+            if location
+            else "تعذّر تحديد الموقع التقريبي"
+        )
 
     with st.expander("الإعدادات", expanded=False):
         use_cloud = is_cloud_configured()
@@ -263,9 +283,9 @@ if user_input:
     ] + st.session_state.messages
 
     search_context = ""
-    if st.session_state.get("live_search", True):
+    if st.session_state.get("live_search", True) and needs_live_search(user_input):
         with st.spinner("جاري البحث..."):
-            found, search_error = search_web(user_input)
+            found, search_error = search_web(user_input, location=location)
         if search_error:
             st.caption(f"البحث الحي غير متاح: {search_error}")
         else:
@@ -278,6 +298,7 @@ if user_input:
                 request_messages,
                 model=active_model,
                 search_context=search_context,
+                location=location,
             )
         except RuntimeError as error:
             reply = f"تعذّر الحصول على الرد:\n\n{error}"
