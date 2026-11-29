@@ -891,6 +891,10 @@ def localize_search_query(query, location):
     return text
 
 
+locatize_txt = localize_search_query
+localize_txt = localize_search_query
+
+
 def _clean_text(value):
     text = re.sub(r"<[^>]+>", " ", value or "")
     return " ".join(html.unescape(text).split())
