@@ -1109,6 +1109,9 @@ def build_image_prompt(query, location=None):
     )
 
 
+build_image_ = build_image_prompt
+
+
 def _openai_image(config, prompt):
     try:
         from openai import OpenAI
