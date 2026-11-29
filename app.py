@@ -5,7 +5,9 @@ from assistant import (
     OLLAMA_HOST,
     PREFERRED_MODEL,
     PRESETS,
+    build_manual_location,
     choose_default_model,
+    client_ip_from_headers,
     cloud_model_name,
     cloud_provider_label,
     detect_location,
@@ -168,9 +170,8 @@ def cloud_diagnostics():
     return verify_cloud_config()
 
 
-@st.cache_data(ttl="1h")
-def user_location():
-    return detect_location()
+def user_location(client_ip=None):
+    return detect_location(client_ip)
 
 
 def apply_preset():
@@ -207,13 +208,61 @@ with st.sidebar:
         value=True,
         key="use_location",
     )
-    location = user_location() if use_location else None
-    if use_location:
-        st.caption(
-            f"موقعك التقريبي: {location_label(location)}"
-            if location
-            else "تعذّر تحديد الموقع التقريبي"
+    st.session_state.setdefault("manual_location", None)
+    st.session_state.setdefault("loc_country_widget", "")
+    st.session_state.setdefault("loc_city_widget", "")
+
+    def apply_manual_location():
+        manual = build_manual_location(
+            st.session_state["loc_country_widget"],
+            st.session_state["loc_city_widget"],
         )
+        if not manual["uncertain"]:
+            st.session_state["manual_location"] = manual
+            st.session_state["loc_country_widget"] = manual["country"]
+            st.session_state["loc_city_widget"] = manual["city"]
+
+    def reset_manual_location():
+        st.session_state["manual_location"] = None
+        st.session_state["loc_country_widget"] = ""
+        st.session_state["loc_city_widget"] = ""
+
+    location = None
+    if use_location:
+        location = st.session_state["manual_location"] or user_location(
+            client_ip_from_headers()
+        )
+        st.caption(f"موقعك التقريبي: {location_label(location)}")
+        if location.get("note"):
+            st.caption(location["note"])
+        with st.expander("تعديل الموقع يدوياً", expanded=False):
+            st.caption("حدّد بلدك ومدينتك إن كان التحديث التلقائي غير دقيق.")
+            st.text_input(
+                "البلد",
+                key="loc_country_widget",
+                placeholder="مثال: المملكة العربية السعودية",
+            )
+            st.text_input(
+                "المدينة",
+                key="loc_city_widget",
+                placeholder="مثال: الرياض",
+            )
+            col_apply, col_reset = st.columns(2)
+            with col_apply:
+                st.button(
+                    "اعتماد",
+                    width="stretch",
+                    key="apply_location",
+                    on_click=apply_manual_location,
+                )
+            with col_reset:
+                st.button(
+                    "تلقائي",
+                    width="stretch",
+                    key="reset_location",
+                    disabled=not st.session_state["manual_location"],
+                    on_click=reset_manual_location,
+                )
 
     with st.expander("الإعدادات", expanded=False):
         use_cloud = is_cloud_configured()
