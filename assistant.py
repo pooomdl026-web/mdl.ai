@@ -55,6 +55,14 @@ IPWHOIS_URL = os.environ.get("MDL_IPWHOIS_URL", "https://ipwho.is/")
 IPAPI_CO_URL = os.environ.get("MDL_IPAPI_CO_URL", "https://ipapi.co/")
 IP_LOCATION_TIMEOUT = float(os.environ.get("MDL_IP_TIMEOUT", "2.0"))
 LOCATION_TOTAL_TIMEOUT = float(os.environ.get("MDL_IP_TOTAL_TIMEOUT", "4.5"))
+REVERSE_GEOCODE_URL = os.environ.get(
+    "MDL_REVERSE_GEOCODE_URL",
+    "https://api.bigdatacloud.net/data/reverse-geocode-client",
+)
+NOMINATIM_URL = os.environ.get(
+    "MDL_NOMINATIM_URL", "https://nominatim.openstreetmap.org/reverse"
+)
+REVERSE_GEOCODE_TIMEOUT = float(os.environ.get("MDL_REVERSE_TIMEOUT", "2.5"))
 LOCATION_CACHE_TTL = 3600
 IP_HEADER_NAMES = (
     "X-Forwarded-For",
@@ -342,6 +350,7 @@ _COUNTRY_TIMEZONES = {
     "ZA": "Africa/Johannesburg",
     "BR": "America/Sao_Paulo",
 }
+_MULTI_TIMEZONE_CODES = {"US", "CA", "AU", "BR", "MX", "ID", "RU"}
 _COUNTRY_ALIASES = {
     "السعودية": "SA",
     "saudi arabia": "SA",
@@ -399,6 +408,7 @@ for _code, _name in _COUNTRY_NAMES_AR.items():
     _COUNTRY_ALIASES.setdefault(_name.casefold(), _code)
     _COUNTRY_ALIASES.setdefault(_code.casefold(), _code)
 _location_cache = {}
+_reverse_cache = {}
 
 
 def _empty_location(note=""):
@@ -624,18 +634,26 @@ def build_manual_location(country, city):
     country_name = _COUNTRY_NAMES_AR.get(code, raw_country)
     currency, symbol = _CURRENCIES.get(code, ("", ""))
     city_name = _CITY_NAMES_AR.get(raw_city, raw_city)
+    timezone = (
+        "" if code in _MULTI_TIMEZONE_CODES else _COUNTRY_TIMEZONES.get(code, "")
+    )
+    note = (
+        "المنطقة الزمنية غير متوفرة بدقة؛ استخدم البحث الحي للوقت المحلي."
+        if code in _MULTI_TIMEZONE_CODES
+        else ""
+    )
     return {
         "country": country_name,
         "country_code": code,
         "region": "",
         "city": city_name,
-        "timezone": _COUNTRY_TIMEZONES.get(code, ""),
+        "timezone": timezone,
         "currency": currency,
         "currency_symbol": symbol,
         "source": "manual",
         "ip": "",
         "uncertain": False,
-        "note": "",
+        "note": note,
         "precision": "city" if city_name else "country" if country_name else "none",
     }
 
@@ -653,6 +671,127 @@ def parse_manual_location(value):
     if second_is_country and not first_is_country:
         first, second = second, first
     return build_manual_location(first, second)
+
+
+def _valid_coordinates(latitude, longitude):
+    try:
+        lat = float(latitude)
+        lon = float(longitude)
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return lat, lon
+
+
+def _fetch_reverse_source(lat, lon, source, timeout=None):
+    timeout = REVERSE_GEOCODE_TIMEOUT if timeout is None else timeout
+    if source == "bigdatacloud":
+        query = urllib.parse.urlencode(
+            {"latitude": lat, "longitude": lon, "localityLanguage": "ar"}
+        )
+        url = f"{REVERSE_GEOCODE_URL.rstrip('/')}?{query}"
+    else:
+        query = urllib.parse.urlencode(
+            {
+                "lat": lat,
+                "lon": lon,
+                "format": "jsonv2",
+                "accept-language": "ar",
+                "addressdetails": 1,
+            }
+        )
+        url = f"{NOMINATIM_URL.rstrip('/')}?{query}"
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "MDL-Assistant/1.0 (browser geolocation)"}
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    if not isinstance(payload, dict):
+        raise ValueError("invalid reverse geocode response")
+    return payload
+
+
+def location_from_coordinates(latitude, longitude, accuracy=None):
+    coords = _valid_coordinates(latitude, longitude)
+    if not coords:
+        return _empty_location("إحداثيات المتصفح غير صالحة؛ الموقع غير مؤكد حالياً.")
+    lat, lon = coords
+    try:
+        radius = float(accuracy) if accuracy is not None else None
+    except (TypeError, ValueError):
+        radius = None
+    accuracy_bucket = "na" if radius is None else str(int(min(radius, 50000) // 5000))
+    cache_key = f"{lat:.3f},{lon:.3f},{accuracy_bucket}"
+    now = time.monotonic()
+    cached = _reverse_cache.get(cache_key)
+    if cached and cached["expires"] > now:
+        return cached["data"]
+    place = None
+    for source in ("bigdatacloud", "nominatim"):
+        try:
+            payload = _fetch_reverse_source(lat, lon, source)
+            if source == "bigdatacloud":
+                country = str(payload.get("countryName") or "").strip()
+                code = str(payload.get("countryCode") or "").strip().upper()
+                city = str(
+                    payload.get("city")
+                    or payload.get("locality")
+                    or payload.get("principalSubdivision")
+                    or ""
+                ).strip()
+            else:
+                address = payload.get("address") or {}
+                country = str(address.get("country") or "").strip()
+                code = str(address.get("country_code") or "").strip().upper()
+                city = str(
+                    address.get("city")
+                    or address.get("town")
+                    or address.get("village")
+                    or address.get("suburb")
+                    or ""
+                ).strip()
+            if country or code:
+                place = (country, city, code)
+                break
+        except Exception:
+            continue
+    if place is None:
+        location = _empty_location(
+            "تعذّر تحويل إحداثيات المتصفح إلى بلد ومدينة مؤكدين؛ الموقع غير مؤكد حالياً."
+        )
+    else:
+        country, city, code = place
+        location = build_manual_location(country, city)
+        if len(code) == 2 and code.isalpha():
+            location["country_code"] = code
+            location["country"] = _COUNTRY_NAMES_AR.get(code, country)
+            location["currency"], location["currency_symbol"] = _CURRENCIES.get(
+                code, ("", "")
+            )
+            location["timezone"] = (
+                "" if code in _MULTI_TIMEZONE_CODES else _COUNTRY_TIMEZONES.get(code, "")
+            )
+        location["source"] = "browser"
+        location["precision"] = "city" if city else "country"
+        notes = []
+        if radius is not None and radius > 5000:
+            location["city"] = ""
+            location["precision"] = "country"
+            notes.append(
+                f"دقة تحديد الموقع {(radius / 1000):.1f} كم؛ المدينة غير مؤكدة."
+            )
+        if not location["timezone"]:
+            notes.append("المنطقة الزمنية تقريبية أو غير متوفرة.")
+        location["note"] = " ".join(notes)
+    if len(_reverse_cache) > 128:
+        for old_key in list(_reverse_cache)[:32]:
+            del _reverse_cache[old_key]
+    _reverse_cache[cache_key] = {
+        "data": location,
+        "expires": now + (LOCATION_CACHE_TTL if not location["uncertain"] else 300),
+    }
+    return location
 
 
 def location_label(location):
@@ -690,8 +829,8 @@ def location_context(location):
     if not details:
         return ""
     return (
-        "موقع المستخدم التقريبي (مُستنتَج تلقائياً من عنوان IP أو حدّده المستخدم "
-        "يدوياً، وقد يكون غير دقيق): "
+        "موقع المستخدم التقريبي (من إذن المتصفح أو حدّده المستخدم يدوياً أو "
+        "استُنتج من عنوان IP، وقد يكون غير دقيق): "
         + "؛ ".join(details)
         + ". استخدم هذا السياق لتخصيص الوقت ومواقيت الصلاة والعملة والأسعار "
         "والأخبار حسب بلد المستخدم عندما يكون ذلك ذا صلة بالسؤال. الوقت المحلي "

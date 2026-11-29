@@ -13,6 +13,7 @@ from assistant import (
     fetch_installed_models,
     format_search_context,
     is_cloud_configured,
+    location_from_coordinates,
     location_label,
     needs_live_search,
     parse_manual_location,
@@ -179,6 +180,82 @@ APP_CSS = """
 st.html(APP_CSS)
 
 
+GEO_HTML = """
+<div class="mdl-geo">
+  <button id="mdl-geo-btn" type="button">استخدام موقع المتصفح</button>
+  <span id="mdl-geo-status" role="status"></span>
+</div>
+"""
+
+GEO_CSS = """
+.mdl-geo { display: flex; flex-direction: column; gap: .35rem; }
+.mdl-geo button {
+  background: var(--st-primary-color, #6a9bff);
+  color: #fff;
+  border: 0;
+  border-radius: 10px;
+  padding: .45rem .7rem;
+  font-size: .9rem;
+  cursor: pointer;
+}
+.mdl-geo button:hover { filter: brightness(1.1); }
+.mdl-geo span {
+  color: var(--st-text-color, #e9edf4);
+  font-size: .8rem;
+  line-height: 1.5;
+}
+"""
+
+GEO_JS = """\
+export default function (component) {
+  const { parentElement, setTriggerValue } = component
+  const button = parentElement.querySelector("#mdl-geo-btn")
+  const status = parentElement.querySelector("#mdl-geo-status")
+  if (!button || !status) return
+
+  button.onclick = () => {
+    status.textContent = "في انتظار موافقتك على الموقع..."
+    if (!navigator.geolocation) {
+      status.textContent = "المتصفح لا يدعم تحديد الموقع."
+      setTriggerValue("location", { error: "المتصفح لا يدعم تحديد الموقع." })
+      return
+    }
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const coords = position.coords
+        status.textContent = "تم الحصول على الموقع."
+        setTriggerValue("location", {
+          lat: coords.latitude,
+          lon: coords.longitude,
+          accuracy: coords.accuracy
+        })
+      },
+      (error) => {
+        const messages = {
+          1: "لم تمنح إذن الموقع؛ يمكنك استخدام التحديد اليدوي.",
+          2: "الموقع غير متاح حالياً من المتصفح.",
+          3: "انتهت مهلة تحديد الموقع."
+        }
+        const message = messages[error.code] || "تعذّر تحديد موقع المتصفح."
+        status.textContent = message
+        setTriggerValue("location", { error: message })
+      },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 }
+    )
+  }
+  return () => { button.onclick = null }
+}
+"""
+
+_GEO_COMPONENT = st.components.v2.component(
+    "mdl_browser_geolocation", html=GEO_HTML, css=GEO_CSS, js=GEO_JS
+)
+
+
+def browser_location_button():
+    return _GEO_COMPONENT(on_location_change=lambda: None)
+
+
 @st.cache_data(ttl=30)
 def model_catalog():
     return fetch_installed_models()
@@ -228,6 +305,9 @@ with st.sidebar:
         key="use_location",
     )
     st.session_state.setdefault("manual_location", None)
+    st.session_state.setdefault("geo_location", None)
+    st.session_state.setdefault("location_source", "auto")
+    st.session_state.setdefault("geo_status", "")
     st.session_state.setdefault("loc_quick_widget", "")
     if st.session_state["manual_location"] and not st.session_state["loc_quick_widget"]:
         st.session_state["loc_quick_widget"] = location_label(
@@ -238,25 +318,61 @@ with st.sidebar:
         manual = parse_manual_location(st.session_state["loc_quick_widget"])
         if not manual["uncertain"]:
             st.session_state["manual_location"] = manual
+            st.session_state["location_source"] = "manual"
             st.session_state["loc_quick_widget"] = location_label(manual)
 
-    def reset_manual_location():
+    def reset_location():
         st.session_state["manual_location"] = None
+        st.session_state["geo_location"] = None
+        st.session_state["location_source"] = "auto"
+        st.session_state["geo_status"] = ""
         st.session_state["loc_quick_widget"] = ""
 
     def preset_location(value):
         def apply():
             st.session_state["loc_quick_widget"] = value
             st.session_state["manual_location"] = parse_manual_location(value)
+            st.session_state["location_source"] = "manual"
 
         return apply
 
+    if use_location:
+        geo_result = browser_location_button()
+        payload = getattr(geo_result, "location", None)
+        if isinstance(payload, dict) and payload:
+            if payload.get("error"):
+                st.session_state["geo_status"] = str(payload["error"])
+            elif "lat" in payload and "lon" in payload:
+                found = location_from_coordinates(
+                    payload["lat"], payload["lon"], payload.get("accuracy")
+                )
+                if found and not found["uncertain"]:
+                    st.session_state["geo_location"] = found
+                    st.session_state["location_source"] = "browser"
+                    st.session_state["geo_status"] = ""
+                else:
+                    st.session_state["geo_status"] = (
+                        "تعذّر تأكيد البلد والمدينة من إحداثيات المتصفح؛ "
+                        "استخدم التحديد اليدوي."
+                    )
+            st.rerun()
+        if st.session_state["geo_status"]:
+            st.caption(st.session_state["geo_status"])
+
     location = None
     if use_location:
-        location = st.session_state["manual_location"] or user_location(
-            client_ip_from_headers()
+        choice = st.session_state["location_source"]
+        if choice == "manual" and st.session_state["manual_location"]:
+            location = st.session_state["manual_location"]
+        elif choice == "browser" and st.session_state["geo_location"]:
+            location = st.session_state["geo_location"]
+        else:
+            location = user_location(client_ip_from_headers())
+        source_labels = {"manual": "يدوي", "browser": "من المتصفح", "auto": "تلقائي"}
+        st.caption(
+            f"موقعك التقريبي ({source_labels.get(choice, 'تلقائي')}): "
+            f"{location_label(location)}"
         )
-        st.caption(f"موقعك التقريبي: {location_label(location)}")
         if location and location.get("note"):
             st.caption(location["note"])
         with st.expander("تعديل الموقع بسرعة", expanded=False):
@@ -292,8 +408,8 @@ with st.sidebar:
                 "العودة للتلقائي",
                 width="stretch",
                 key="reset_location",
-                disabled=not st.session_state["manual_location"],
-                on_click=reset_manual_location,
+                disabled=st.session_state["location_source"] == "auto",
+                on_click=reset_location,
             )
 
     with st.expander("الإعدادات", expanded=False):
