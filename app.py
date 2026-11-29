@@ -51,7 +51,7 @@ APP_CSS = """
   }
   .block-container { max-width: 820px; }
   [data-testid="stHeader"] { background: var(--mdl-bg) !important; }
-
+[data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"], .stDeployButton, #MainMenu, footer { display: none !important; }
   [data-testid="stChatMessage"] {
     direction: rtl !important;
     unicode-bidi: isolate !important;
