@@ -1,0 +1,275 @@
+import streamlit as st
+
+from assistant import (
+    DEFAULT_MODE,
+    OLLAMA_HOST,
+    PREFERRED_MODEL,
+    PRESETS,
+    choose_default_model,
+    cloud_model_name,
+    cloud_provider_label,
+    fetch_installed_models,
+    format_search_context,
+    is_cloud_configured,
+    search_web,
+    send_message,
+)
+
+st.set_page_config(
+    page_title="MDL",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+APP_CSS = """
+<style>
+  :root {
+    --mdl-bg: #0e1015;
+    --mdl-surface: #1a1e26;
+    --mdl-user: #233044;
+    --mdl-text: #e9edf4;
+    --mdl-muted: #9aa4b5;
+    --mdl-accent: #6a9bff;
+  }
+  html, body, [data-testid="stAppViewContainer"],
+  [data-testid="stHeader"] {
+    background-color: var(--mdl-bg) !important;
+  }
+  [data-testid="stAppViewContainer"] section[data-testid="stMain"] {
+    background: transparent !important;
+  }
+  .block-container { max-width: 820px; }
+  [data-testid="stHeader"] { background: var(--mdl-bg) !important; }
+
+  [data-testid="stChatMessage"] {
+    direction: rtl !important;
+    unicode-bidi: isolate !important;
+    max-width: 86%;
+    margin: .6rem 0;
+    padding: .5rem .9rem;
+    border: 1px solid rgba(255, 255, 255, .07);
+    border-radius: 16px;
+    background: var(--mdl-surface);
+    box-shadow: none;
+    overflow-wrap: anywhere;
+  }
+  [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
+    background: var(--mdl-user);
+    border-color: rgba(106, 155, 255, .28);
+    margin-left: auto;
+    margin-right: 0;
+    border-bottom-right-radius: 5px;
+  }
+  [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) {
+    margin-right: auto;
+    margin-left: 0;
+    border-bottom-left-radius: 5px;
+  }
+  [data-testid="stChatMessage"] [data-testid^="chatAvatarIcon"],
+  [data-testid="stChatMessage"] [data-testid^="stAvatar"],
+  [data-testid="stChatMessage"] .stAvatarContainer { display: none !important; }
+
+  [data-testid="stChatMessageContent"] {
+    direction: rtl !important;
+    text-align: right !important;
+    unicode-bidi: plaintext !important;
+    padding: .1rem .2rem;
+    color: var(--mdl-text);
+    font-size: .96rem;
+    line-height: 1.85;
+    overflow-wrap: anywhere;
+  }
+  [data-testid="stChatMessageContent"] p { margin: 0 0 .5rem; }
+  [data-testid="stChatMessageContent"] p:last-child { margin-bottom: 0; }
+  [data-testid="stChatMessageContent"] h1,
+  [data-testid="stChatMessageContent"] h2,
+  [data-testid="stChatMessageContent"] h3 { margin: .7rem 0 .4rem; line-height: 1.4; }
+  [data-testid="stChatMessageContent"] ul,
+  [data-testid="stChatMessageContent"] ol { padding-inline-start: 1.3rem; margin: .4rem 0 .6rem; }
+  [data-testid="stChatMessageContent"] li { margin: .15rem 0; }
+  [data-testid="stChatMessageContent"] blockquote {
+    border-inline-start: 3px solid var(--mdl-accent);
+    padding-inline-start: .75rem;
+    color: var(--mdl-muted);
+    margin: .5rem 0;
+  }
+  [data-testid="stChatMessageContent"] code,
+  [data-testid="stChatMessageContent"] pre {
+    direction: ltr !important;
+    text-align: left !important;
+    unicode-bidi: isolate !important;
+  }
+  [data-testid="stChatMessageContent"] code {
+    background: rgba(106, 155, 255, .14);
+    color: #dbe7ff;
+    padding: .12rem .38rem;
+    border-radius: 6px;
+    font-size: .9em;
+  }
+  [data-testid="stChatMessageContent"] pre {
+    background: #0a0d12;
+    border: 1px solid rgba(255, 255, 255, .08);
+    border-radius: 10px;
+    padding: .75rem .9rem;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  [data-testid="stChatMessageContent"] pre code {
+    background: transparent;
+    padding: 0;
+  }
+  [data-testid="stChatMessageContent"] table {
+    border-collapse: collapse;
+    width: 100%;
+    max-width: 100%;
+  }
+  [data-testid="stChatMessageContent"] th,
+  [data-testid="stChatMessageContent"] td {
+    border: 1px solid rgba(255, 255, 255, .12);
+    padding: .35rem .55rem;
+  }
+
+  [data-testid="stChatInput"] textarea,
+  textarea[data-testid="stChatInputTextArea"] {
+    direction: rtl !important;
+    text-align: right !important;
+    unicode-bidi: plaintext !important;
+    background: var(--mdl-surface) !important;
+    border: 1px solid rgba(255, 255, 255, .12) !important;
+    border-radius: 14px !important;
+    padding: .7rem 1rem;
+    color: var(--mdl-text);
+  }
+  [data-testid="stChatInput"] textarea::placeholder { color: var(--mdl-muted); }
+
+  @media (max-width: 640px) {
+    .block-container { padding-left: .8rem; padding-right: .8rem; }
+    [data-testid="stChatMessage"] { max-width: 100%; }
+    [data-testid="stChatMessageContent"] { font-size: .94rem; }
+    [data-testid="stChatMessageContent"] table { display: block; overflow-x: auto; }
+  }
+</style>
+"""
+
+st.html(APP_CSS)
+
+
+@st.cache_data(ttl=30)
+def model_catalog():
+    return fetch_installed_models()
+
+
+def apply_preset():
+    st.session_state["system_prompt"] = PRESETS[st.session_state["work_mode"]]
+
+
+def start_new_chat():
+    st.session_state["messages"] = []
+    st.session_state["work_mode"] = DEFAULT_MODE
+    st.session_state["system_prompt"] = PRESETS[DEFAULT_MODE]
+
+
+st.session_state.setdefault("messages", [])
+st.session_state.setdefault("work_mode", DEFAULT_MODE)
+st.session_state.setdefault("system_prompt", PRESETS[DEFAULT_MODE])
+
+with st.sidebar:
+    st.subheader("MDL", icon=":material/auto_awesome:")
+    st.button(
+        "محادثة جديدة",
+        type="primary",
+        width="stretch",
+        icon=":material/add:",
+        on_click=start_new_chat,
+        key="new_chat",
+    )
+    st.toggle(
+        "بحث حي في الإنترنت",
+        value=True,
+        key="live_search",
+    )
+
+    with st.expander("الإعدادات", expanded=False):
+        use_cloud = is_cloud_configured()
+        if use_cloud:
+            model_options = [cloud_model_name()]
+            fetch_error = None
+            installed_models = []
+            fallback_model = model_options[0]
+        else:
+            installed_models, fetch_error = model_catalog()
+            model_options = list(installed_models)
+            if PREFERRED_MODEL not in model_options:
+                model_options.append(PREFERRED_MODEL)
+            fallback_model = next(
+                (name for name in model_options if name.startswith(PREFERRED_MODEL)),
+                choose_default_model(installed_models),
+            )
+        if st.session_state.get("active_model") not in model_options:
+            st.session_state["active_model"] = fallback_model
+        active_model = st.selectbox("النموذج", model_options, key="active_model")
+
+        if use_cloud:
+            st.caption(f"{cloud_provider_label()} API · {active_model}")
+        elif fetch_error:
+            st.warning(fetch_error)
+        elif active_model in installed_models:
+            st.caption(f"{active_model} جاهز محلياً")
+        else:
+            st.caption(f"النموذج غير مثبت: ollama pull {active_model}")
+        if not use_cloud:
+            st.caption(f"Ollama · {OLLAMA_HOST}")
+
+        st.selectbox(
+            "وضع العمل",
+            list(PRESETS),
+            key="work_mode",
+            on_change=apply_preset,
+        )
+        st.text_area("تعليمات النظام", key="system_prompt", height=110)
+
+welcome = st.container()
+
+if not st.session_state.messages:
+    with welcome:
+        st.title("MDL", icon=":material/auto_awesome:")
+        st.caption("مساعدك الذكي بالعربية")
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+user_input = st.chat_input("اكتب رسالتك...", submit_mode="disable")
+
+if user_input:
+    welcome.empty()
+    st.session_state.messages.append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.markdown(user_input)
+
+    request_messages = [
+        {"role": "system", "content": st.session_state["system_prompt"]}
+    ] + st.session_state.messages
+
+    search_context = ""
+    if st.session_state.get("live_search", True):
+        with st.spinner("جاري البحث..."):
+            found, search_error = search_web(user_input)
+        if search_error:
+            st.caption(f"البحث الحي غير متاح: {search_error}")
+        else:
+            search_context = format_search_context(found)
+
+    with st.spinner("جاري التفكير..."):
+        try:
+            reply = send_message(
+                request_messages,
+                model=active_model,
+                search_context=search_context,
+            )
+        except Exception as error:
+            reply = f"تعذّر الحصول على الرد: {error}"
+
+    st.session_state.messages.append({"role": "assistant", "content": reply})
+    with st.chat_message("assistant"):
+        st.markdown(reply)
