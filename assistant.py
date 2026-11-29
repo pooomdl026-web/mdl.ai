@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime
+from email.utils import parsedate_to_datetime
 
 try:
     from zoneinfo import ZoneInfo
@@ -51,7 +52,9 @@ GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 IP_LOCATION_URL = os.environ.get("MDL_IP_LOCATION_URL", "http://ip-api.com/json/")
 IPWHOIS_URL = os.environ.get("MDL_IPWHOIS_URL", "https://ipwho.is/")
-IP_LOCATION_TIMEOUT = float(os.environ.get("MDL_IP_TIMEOUT", "2.5"))
+IPAPI_CO_URL = os.environ.get("MDL_IPAPI_CO_URL", "https://ipapi.co/")
+IP_LOCATION_TIMEOUT = float(os.environ.get("MDL_IP_TIMEOUT", "2.0"))
+LOCATION_TOTAL_TIMEOUT = float(os.environ.get("MDL_IP_TOTAL_TIMEOUT", "4.5"))
 LOCATION_CACHE_TTL = 3600
 IP_HEADER_NAMES = (
     "X-Forwarded-For",
@@ -90,9 +93,19 @@ REPLY_RULE = (
 INTERNET_RULE = (
     "أنت متصل بالإنترنت وتستطيع البحث المباشر؛ إذا أُرفقت نتائج بحث حي أدناه "
     "فاستخدمها مرجعاً أساسياً للأسئلة الحديثة والأخبار والأسعار والعملات، وانسب "
-    "الوقائع والأرقام إلى مصادرها بإيجاز. لا تقل أبداً إنك غير متصل بالإنترنت أو "
-    "إن معلوماتك تتوقف عند سنة سابقة، ولا تخترع أحداثاً أو أسعاراً لم تُذكر في "
-    "النتائج أو في سياقك؛ وإذا لم تكفِ النتائج فأجب بما هو مؤكد وبيّن حدوده بوضوح."
+    "الوقائع والأرقام إلى مصادرها وتواريخها بإيجاز. لا تقل أبداً إنك غير متصل "
+    "بالإنترنت أو إن معلوماتك تتوقف عند سنة سابقة، ولا تخترع أحداثاً أو أسعاراً "
+    "لم تُذكر في النتائج أو في سياقك؛ وإذا لم تكفِ النتائج فأجب بما هو مؤكد وبيّن "
+    "حدوده بوضوح. عند ذكر سعر أو خبر أو بيانات من البحث: اذكر تاريخ المصدر أو "
+    "التقرير كما ورد، وإذا لم يكن التاريخ هو اليوم الحالي أو لم يُذكر أصلاً فقل "
+    "صراحة إن المعلومة غير مؤكدة التحديث اللحظي ولا تعرضها بوصفها سعر اليوم، "
+    "ودون ثقة مبالغ فيها في أرقام قديمة أو غير مؤرخة."
+)
+FORMAT_RULE = (
+    "اعرض القوائم والنقاط بصياغة Markdown قياسية: ابدأ كل نقطة بعلامة `-` أو "
+    "برقم يليه نقطة في سطر مستقل، ولا تكتب رمز • منفصلاً عن نصه أو تضع فاصلة "
+    "أو مسافات بين العلامة وأول كلمة. اجعل كل نقطة جملة كاملة قصيرة، واترك سطراً "
+    "واحداً بين المجموعات، وتجنّب تقطيع الكلمات أو كسر الأسطر داخل الكلمة."
 )
 
 _PRESET_PROMPTS = {
@@ -468,19 +481,28 @@ def client_ip_from_headers(headers=None):
 
 
 def _location_from_payload(payload, source, ip):
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("error") is True:
         raise ValueError("invalid location payload")
     country_code = str(
         payload.get("countryCode") or payload.get("country_code") or ""
     ).strip().upper()
-    country = str(payload.get("country") or "").strip()
+    country = str(
+        payload.get("country") or payload.get("country_name") or ""
+    ).strip()
     city = str(payload.get("city") or "").strip()
     region = str(payload.get("regionName") or payload.get("region") or "").strip()
     raw_timezone = payload.get("timezone")
     if isinstance(raw_timezone, dict):
         raw_timezone = raw_timezone.get("id")
     timezone = str(raw_timezone or "").strip()
-    if not country_code and not country and not city:
+    if not country_code or len(country_code) != 2 or not country_code.isalpha():
+        unconfirmed = _empty_location(
+            "لم يتأكد البلد من مصدر الموقع؛ الموقع غير مؤكد حالياً."
+        )
+        unconfirmed["source"] = source
+        unconfirmed["ip"] = ip
+        return unconfirmed
+    if not country and not city:
         raise ValueError("empty location payload")
     currency, symbol = _CURRENCIES.get(country_code, ("", ""))
     return {
@@ -495,28 +517,35 @@ def _location_from_payload(payload, source, ip):
         "ip": ip,
         "uncertain": False,
         "note": "" if city else "المدينة التقريبية غير متوفرة من مصدر الموقع.",
-        "precision": "city" if city else "country" if (country_code or country) else "none",
+        "precision": "city" if city else "country",
     }
 
 
-def _fetch_location_source(ip, source):
+def _fetch_location_source(ip, source, timeout=None):
+    timeout = IP_LOCATION_TIMEOUT if timeout is None else timeout
     if source == "ip-api":
         query = urllib.parse.urlencode(
             {"fields": "status,country,countryCode,regionName,city,timezone"}
         )
         url = f"{IP_LOCATION_URL.rstrip('/')}/{ip}?{query}"
-    else:
+    elif source == "ipwho.is":
         url = f"{IPWHOIS_URL.rstrip('/')}/{ip}"
+    else:
+        url = f"{IPAPI_CO_URL.rstrip('/')}/{ip}/json/"
     request = urllib.request.Request(
         url,
         headers={"User-Agent": "MDL-Assistant/1.0", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=IP_LOCATION_TIMEOUT) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8", errors="replace"))
+    if not isinstance(payload, dict):
+        raise ValueError("invalid location response")
     if source == "ip-api" and payload.get("status") != "success":
         raise ValueError(payload.get("message") or "ip-api lookup failed")
     if source == "ipwho.is" and payload.get("success") is False:
         raise ValueError(payload.get("message") or "ipwho.is lookup failed")
+    if source == "ipapi.co" and payload.get("error"):
+        raise ValueError(payload.get("reason") or "ipapi.co lookup failed")
     return payload
 
 
@@ -541,16 +570,26 @@ def detect_location(client_ip=None):
     cached = _location_cache.get(ip)
     if cached and cached["expires"] > now:
         return cached["data"]
+    deadline = now + LOCATION_TOTAL_TIMEOUT
     location = None
-    for source in ("ip-api", "ipwho.is"):
-        try:
-            location = _location_from_payload(_fetch_location_source(ip, source), source, ip)
+    for source in ("ip-api", "ipwho.is", "ipapi.co"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
             break
+        try:
+            candidate = _location_from_payload(
+                _fetch_location_source(ip, source, min(IP_LOCATION_TIMEOUT, remaining)),
+                source,
+                ip,
+            )
+            if not candidate["uncertain"]:
+                location = candidate
+                break
         except Exception:
             continue
     if location is None:
         location = _empty_location(
-            "تعذّر الوصول إلى خدمات تحديد الموقع؛ الموقع غير مؤكد حالياً."
+            "لم يتأكد الموقع من المصادر المتاحة؛ الموقع غير مؤكد حالياً."
         )
         location["ip"] = ip
     if len(_location_cache) > 256:
@@ -563,18 +602,25 @@ def detect_location(client_ip=None):
     return location
 
 
+def _country_code_for(value):
+    key = " ".join(str(value or "").split()).casefold()
+    if not key:
+        return ""
+    code = _COUNTRY_ALIASES.get(key, "")
+    if code:
+        return code
+    for alias, candidate in _COUNTRY_ALIASES.items():
+        if alias and (alias in key or key in alias):
+            return candidate
+    return ""
+
+
 def build_manual_location(country, city):
     raw_country = " ".join(str(country or "").split())
     raw_city = " ".join(str(city or "").split())
     if not raw_country and not raw_city:
         return _empty_location("لم يُحدد البلد أو المدينة؛ الموقع غير مؤكد حالياً.")
-    key = raw_country.casefold()
-    code = _COUNTRY_ALIASES.get(key, "")
-    if not code:
-        for alias, candidate in _COUNTRY_ALIASES.items():
-            if alias and (alias in key or key in alias):
-                code = candidate
-                break
+    code = _country_code_for(raw_country)
     country_name = _COUNTRY_NAMES_AR.get(code, raw_country)
     currency, symbol = _CURRENCIES.get(code, ("", ""))
     city_name = _CITY_NAMES_AR.get(raw_city, raw_city)
@@ -592,6 +638,21 @@ def build_manual_location(country, city):
         "note": "",
         "precision": "city" if city_name else "country" if country_name else "none",
     }
+
+
+def parse_manual_location(value):
+    text = " ".join(str(value or "").split())
+    if not text:
+        return _empty_location("لم يُحدد البلد أو المدينة؛ الموقع غير مؤكد حالياً.")
+    parts = [part.strip() for part in re.split(r"[،,]", text) if part.strip()]
+    if len(parts) < 2:
+        return build_manual_location(text, "")
+    first, second = parts[0], parts[1]
+    first_is_country = bool(_country_code_for(first))
+    second_is_country = bool(_country_code_for(second))
+    if second_is_country and not first_is_country:
+        first, second = second, first
+    return build_manual_location(first, second)
 
 
 def location_label(location):
@@ -688,16 +749,6 @@ def localize_search_query(query, location):
         place = country
     if place and place not in text and f"في {place}" not in text:
         return f"{text} في {place}"
-    return text
-
-    country = str(location.get("country") or "").strip()
-    city = str(location.get("city") or "").strip()
-    if " في " in text or "في " in text[:3]:
-        return text
-    if _FINANCE_PATTERN.search(text) and country:
-        return f"{text} في {country}"
-    if _WEATHER_PATTERN.search(text) and city:
-        return f"{text} في {city}"
     return text
 
 
@@ -802,21 +853,51 @@ def search_web(query, max_results=5, location=None):
     return results[:max_results], None
 
 
+def _source_date_note(raw_date):
+    text = " ".join(str(raw_date or "").split())
+    today = datetime.now().date()
+    if not text:
+        return (
+            f"تاريخ النشر غير متوفر (تاريخ الاسترجاع اليوم {today:%Y-%m-%d})؛ "
+            "لا تعرض هذه المعلومة بوصفها تحديثاً لحظياً."
+        )
+    published = None
+    try:
+        published = parsedate_to_datetime(text).date()
+    except (TypeError, ValueError, OverflowError):
+        match = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+        if match:
+            try:
+                published = datetime(
+                    int(match.group(1)), int(match.group(2)), int(match.group(3))
+                ).date()
+            except ValueError:
+                published = None
+    if published == today:
+        status = f"تاريخ النشر {published:%Y-%m-%d} (اليوم)"
+    elif published:
+        status = f"تاريخ النشر {published:%Y-%m-%d} (ليس اليوم)"
+    else:
+        status = f"تاريخ النشر كما ورد: {text} (لم يتحقق التاريخ)"
+    return status + "؛ اذكر هذا التاريخ عند استخدام المعلومة ولا تفترض تحديثاً لحظياً."
+
+
 def format_search_context(results):
     if not results:
         return ""
-    lines = ["نتائج بحث حي من الإنترنت (مُسترجعة الآن):"]
+    lines = [f"نتائج بحث من الإنترنت (استرجعت اليوم {datetime.now():%Y-%m-%d}):"]
     for index, item in enumerate(results[:5], 1):
-        date = item.get("date") or "تاريخ النشر غير متوفر (تاريخ الاسترجاع هو الآن)"
         lines.append(
             f"{index}. العنوان: {item.get('title', '')}\n"
-            f"   التاريخ: {date}\n"
+            f"   التاريخ: {_source_date_note(item.get('date'))}\n"
             f"   المصدر: {item.get('url', '')}\n"
             f"   المقتطف: {item.get('body', '')}"
         )
     lines.append(
-        "استخدم هذه النتائج بوصفها معلومات حديثة، وانسب الوقائع إلى مصادرها، "
-        "واكتب الإجابة كاملة بالعربية حتى لو كانت النتائج بلغة أخرى."
+        "انسب كل سعر أو خبر أو رقم إلى مصدره وتاريخه كما وردا أعلاه. إذا كان "
+        "التاريخ أقدم من اليوم أو غير متوفر فقل صراحة إن المعلومة غير مؤكدة "
+        "التحديث اللحظي، ولا تعرضها بوصفها سعر أو خبر اليوم، ولا تبالغ في الثقة "
+        "بأرقام غير مؤرخة. اكتب الإجابة كاملة بالعربية حتى لو كانت النتائج بلغة أخرى."
     )
     return "\n".join(lines)
 
@@ -949,6 +1030,7 @@ def with_language_guard(messages, search_context="", location=None):
         *editable_prompts,
         LANGUAGE_GUARD,
         INTERNET_RULE,
+        FORMAT_RULE,
         current_datetime_context(location),
     ]
     location_text = location_context(location)

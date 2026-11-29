@@ -5,7 +5,6 @@ from assistant import (
     OLLAMA_HOST,
     PREFERRED_MODEL,
     PRESETS,
-    build_manual_location,
     choose_default_model,
     client_ip_from_headers,
     cloud_model_name,
@@ -16,6 +15,7 @@ from assistant import (
     is_cloud_configured,
     location_label,
     needs_live_search,
+    parse_manual_location,
     search_web,
     send_message,
     verify_cloud_config,
@@ -78,12 +78,13 @@ APP_CSS = """
   [data-testid="stChatMessageContent"] {
     direction: rtl !important;
     text-align: right !important;
-    unicode-bidi: plaintext !important;
+    unicode-bidi: isolate !important;
     padding: .1rem .2rem;
     color: var(--mdl-text);
     font-size: .96rem;
-    line-height: 1.85;
-    overflow-wrap: anywhere;
+    line-height: 1.9;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
   [data-testid="stChatMessageContent"] p { margin: 0 0 .5rem; }
   [data-testid="stChatMessageContent"] p:last-child { margin-bottom: 0; }
@@ -91,8 +92,26 @@ APP_CSS = """
   [data-testid="stChatMessageContent"] h2,
   [data-testid="stChatMessageContent"] h3 { margin: .7rem 0 .4rem; line-height: 1.4; }
   [data-testid="stChatMessageContent"] ul,
-  [data-testid="stChatMessageContent"] ol { padding-inline-start: 1.3rem; margin: .4rem 0 .6rem; }
-  [data-testid="stChatMessageContent"] li { margin: .15rem 0; }
+  [data-testid="stChatMessageContent"] ol {
+    direction: rtl !important;
+    text-align: right !important;
+    unicode-bidi: isolate !important;
+    list-style-position: outside !important;
+    padding-inline-start: 1.4rem !important;
+    margin: .4rem 0 .6rem;
+  }
+  [data-testid="stChatMessageContent"] li {
+    direction: rtl !important;
+    unicode-bidi: isolate !important;
+    display: list-item !important;
+    margin: .2rem 0;
+    padding-inline-start: .15rem;
+    line-height: 1.8;
+  }
+  [data-testid="stChatMessageContent"] li::marker {
+    color: var(--mdl-accent);
+    white-space: nowrap;
+  }
   [data-testid="stChatMessageContent"] blockquote {
     border-inline-start: 3px solid var(--mdl-accent);
     padding-inline-start: .75rem;
@@ -209,23 +228,28 @@ with st.sidebar:
         key="use_location",
     )
     st.session_state.setdefault("manual_location", None)
-    st.session_state.setdefault("loc_country_widget", "")
-    st.session_state.setdefault("loc_city_widget", "")
-
-    def apply_manual_location():
-        manual = build_manual_location(
-            st.session_state["loc_country_widget"],
-            st.session_state["loc_city_widget"],
+    st.session_state.setdefault("loc_quick_widget", "")
+    if st.session_state["manual_location"] and not st.session_state["loc_quick_widget"]:
+        st.session_state["loc_quick_widget"] = location_label(
+            st.session_state["manual_location"]
         )
+
+    def apply_quick_location():
+        manual = parse_manual_location(st.session_state["loc_quick_widget"])
         if not manual["uncertain"]:
             st.session_state["manual_location"] = manual
-            st.session_state["loc_country_widget"] = manual["country"]
-            st.session_state["loc_city_widget"] = manual["city"]
+            st.session_state["loc_quick_widget"] = location_label(manual)
 
     def reset_manual_location():
         st.session_state["manual_location"] = None
-        st.session_state["loc_country_widget"] = ""
-        st.session_state["loc_city_widget"] = ""
+        st.session_state["loc_quick_widget"] = ""
+
+    def preset_location(value):
+        def apply():
+            st.session_state["loc_quick_widget"] = value
+            st.session_state["manual_location"] = parse_manual_location(value)
+
+        return apply
 
     location = None
     if use_location:
@@ -233,36 +257,44 @@ with st.sidebar:
             client_ip_from_headers()
         )
         st.caption(f"موقعك التقريبي: {location_label(location)}")
-        if location.get("note"):
+        if location and location.get("note"):
             st.caption(location["note"])
-        with st.expander("تعديل الموقع يدوياً", expanded=False):
-            st.caption("حدّد بلدك ومدينتك إن كان التحديث التلقائي غير دقيق.")
+        with st.expander("تعديل الموقع بسرعة", expanded=False):
+            st.caption("اكتب «المدينة، البلد» أو البلد وحده؛ يُحفظ للجلسة الحالية.")
             st.text_input(
-                "البلد",
-                key="loc_country_widget",
-                placeholder="مثال: المملكة العربية السعودية",
+                "الموقع",
+                key="loc_quick_widget",
+                placeholder="مثال: الدوحة، قطر",
+                label_visibility="collapsed",
             )
-            st.text_input(
-                "المدينة",
-                key="loc_city_widget",
-                placeholder="مثال: الرياض",
+            st.button(
+                "اعتماد الموقع",
+                width="stretch",
+                key="apply_location",
+                on_click=apply_quick_location,
             )
-            col_apply, col_reset = st.columns(2)
-            with col_apply:
-                st.button(
-                    "اعتماد",
-                    width="stretch",
-                    key="apply_location",
-                    on_click=apply_manual_location,
-                )
-            with col_reset:
-                st.button(
-                    "تلقائي",
-                    width="stretch",
-                    key="reset_location",
-                    disabled=not st.session_state["manual_location"],
-                    on_click=reset_manual_location,
-                )
+            st.caption("أو اختر سريعاً:")
+            presets = (
+                ("الدوحة", "الدوحة، قطر"),
+                ("الرياض", "الرياض، السعودية"),
+                ("القاهرة", "القاهرة، مصر"),
+                ("دبي", "دبي، الإمارات"),
+            )
+            for column, (label, value) in zip(st.columns(4), presets):
+                with column:
+                    st.button(
+                        label,
+                        width="stretch",
+                        key=f"preset_{label}",
+                        on_click=preset_location(value),
+                    )
+            st.button(
+                "العودة للتلقائي",
+                width="stretch",
+                key="reset_location",
+                disabled=not st.session_state["manual_location"],
+                on_click=reset_manual_location,
+            )
 
     with st.expander("الإعدادات", expanded=False):
         use_cloud = is_cloud_configured()
