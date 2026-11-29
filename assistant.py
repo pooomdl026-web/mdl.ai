@@ -37,7 +37,7 @@ DEFAULT_TEMPERATURE = 0.2
 OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
 GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
-GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 
 def normalize_groq_base_url(value=None):
@@ -379,7 +379,7 @@ def _cloud_error_hint(error, config, requested_model):
             "أو أن الرابط لا يشير إلى Groq. "
             "الرابط الصحيح: https://api.groq.com/openai/v1 "
             "وقائمة الموديلات: https://console.groq.com/docs/models. "
-            "جرّب GROQ_MODEL=llama-3.3-70b-versatile"
+            f"جرّب GROQ_MODEL={GROQ_DEFAULT_MODEL}"
         )
     if status == 429 or error_type == "RateLimitError":
         return "تجاوزت حد الطلبات أو الرصيد المتاح؛ راجع حدود حساب Groq."
