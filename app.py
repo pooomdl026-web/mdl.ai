@@ -5,6 +5,7 @@ from assistant import (
     OLLAMA_HOST,
     PREFERRED_MODEL,
     PRESETS,
+    build_image_prompt,
     choose_default_model,
     client_ip_from_headers,
     cloud_model_name,
@@ -12,6 +13,7 @@ from assistant import (
     detect_location,
     fetch_installed_models,
     format_search_context,
+    generate_image,
     is_cloud_configured,
     location_from_coordinates,
     location_label,
@@ -21,6 +23,7 @@ from assistant import (
     search_web,
     send_message,
     verify_cloud_config,
+    wants_image,
 )
 
 st.set_page_config(
@@ -144,6 +147,15 @@ APP_CSS = """
   [data-testid="stChatMessageContent"] pre code {
     background: transparent;
     padding: 0;
+  }
+  [data-testid="stChatMessageContent"] img {
+    max-width: 100% !important;
+    height: auto !important;
+    border-radius: 12px !important;
+    display: block;
+  }
+  [data-testid="stChatMessageContent"] .stDownloadButton {
+    margin-top: .4rem;
   }
   [data-testid="stChatMessageContent"] table {
     border-collapse: collapse;
@@ -271,6 +283,27 @@ _GEO_COMPONENT = st.components.v2.component(
 
 def browser_location_button(key=None):
     return _GEO_COMPONENT(key=key, on_location_change=lambda: None)
+
+
+def render_message(message, key_suffix):
+    with st.chat_message(message["role"]):
+        if message.get("content"):
+            st.markdown(message["content"])
+        if message.get("image"):
+            mime = message.get("mime") or "image/png"
+            extension = ".png" if "png" in mime else ".jpg"
+            st.image(
+                message["image"],
+                width="stretch",
+                alt=message.get("prompt") or "صورة مولّدة",
+            )
+            st.download_button(
+                "تحميل الصورة",
+                data=message["image"],
+                file_name=f"mdl-image-{key_suffix}{extension}",
+                mime=mime,
+                key=f"download_image_{key_suffix}",
+            )
 
 
 @st.cache_data(ttl=30)
@@ -506,9 +539,8 @@ if show_location_card:
             on_click=skip_location_prompt,
         )
 
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+for index, message in enumerate(st.session_state.messages):
+    render_message(message, index)
 
 user_input = st.chat_input("اكتب رسالتك...", submit_mode="disable")
 
@@ -518,42 +550,74 @@ if user_input:
     with st.chat_message("user"):
         st.markdown(user_input)
 
-    request_messages = [
-        {"role": "system", "content": st.session_state["system_prompt"]}
-    ] + st.session_state.messages
-
-    search_context = ""
-    if needs_live_search(user_input):
-        with st.spinner("جاري البحث..."):
-            found, search_error = search_web(user_input, location=location)
-        if search_error:
-            st.caption(f"البحث الحي غير متاح: {search_error}")
+    image_handled = False
+    if wants_image(user_input):
+        prompt = build_image_prompt(user_input, location)
+        with st.spinner("جاري توليد الصورة..."):
+            try:
+                generated = generate_image(prompt, location)
+            except RuntimeError as error:
+                generated = None
+                generation_error = str(error)
+        if generated:
+            reply = (
+                "تم توليد الصورة من الوصف: " + prompt + "\n\n"
+                f"المصدر: {generated['source']}."
+            )
+            message = {
+                "role": "assistant",
+                "content": reply,
+                "image": generated["image"],
+                "mime": generated["mime"],
+                "prompt": prompt,
+            }
         else:
-            search_context = format_search_context(found)
+            message = {
+                "role": "assistant",
+                "content": "تعذّر توليد الصورة؛ لم تُنشأ أي صورة.\n\n" + generation_error,
+            }
+        st.session_state.messages.append(message)
+        render_message(message, len(st.session_state.messages) - 1)
+        image_handled = True
 
-    cloud_error = False
-    with st.spinner("جاري التفكير..."):
-        try:
-            reply = send_message(
-                request_messages,
-                model=active_model,
-                search_context=search_context,
-                location=location,
-            )
-        except RuntimeError as error:
-            reply = f"تعذّر الحصول على الرد:\n\n{error}"
-            cloud_error = True
-        except Exception as error:
-            reply = f"تعذّر الحصول على الرد: {type(error).__name__}: {error}"
+    if not image_handled:
+        request_messages = [
+            {"role": "system", "content": st.session_state["system_prompt"]}
+        ] + st.session_state.messages
 
-    if cloud_error and is_cloud_configured():
-        connection_ok, connection_details = cloud_diagnostics()
-        with st.expander("تشخيص الاتصال بالمزوّد السحابي"):
-            st.write(
-                ("الاتصال سليم: " if connection_ok else "يحتاج إصلاحاً: ")
-                + connection_details
-            )
+        search_context = ""
+        if needs_live_search(user_input):
+            with st.spinner("جاري البحث..."):
+                found, search_error = search_web(user_input, location=location)
+            if search_error:
+                st.caption(f"البحث الحي غير متاح: {search_error}")
+            else:
+                search_context = format_search_context(found)
 
-    st.session_state.messages.append({"role": "assistant", "content": reply})
-    with st.chat_message("assistant"):
-        st.markdown(reply)
+        cloud_error = False
+        with st.spinner("جاري التفكير..."):
+            try:
+                reply = send_message(
+                    request_messages,
+                    model=active_model,
+                    search_context=search_context,
+                    location=location,
+                )
+            except RuntimeError as error:
+                reply = f"تعذّر الحصول على الرد:\n\n{error}"
+                cloud_error = True
+            except Exception as error:
+                reply = f"تعذّر الحصول على الرد: {type(error).__name__}: {error}"
+
+        if cloud_error and is_cloud_configured():
+            connection_ok, connection_details = cloud_diagnostics()
+            with st.expander("تشخيص الاتصال بالمزوّد السحابي"):
+                st.write(
+                    ("الاتصال سليم: " if connection_ok else "يحتاج إصلاحاً: ")
+                    + connection_details
+                )
+
+        st.session_state.messages.append({"role": "assistant", "content": reply})
+        render_message(
+            st.session_state.messages[-1], len(st.session_state.messages) - 1
+        )

@@ -1,3 +1,4 @@
+import base64
 import html
 import ipaddress
 import json
@@ -64,6 +65,11 @@ NOMINATIM_URL = os.environ.get(
 )
 REVERSE_GEOCODE_TIMEOUT = float(os.environ.get("MDL_REVERSE_TIMEOUT", "2.5"))
 LOCATION_CACHE_TTL = 3600
+IMAGE_TIMEOUT = float(os.environ.get("MDL_IMAGE_TIMEOUT", "25"))
+IMAGE_MODEL = os.environ.get("OPENAI_IMAGE_MODEL", "dall-e-3")
+POLLINATIONS_URL = os.environ.get(
+    "MDL_IMAGE_FALLBACK_URL", "https://image.pollinations.ai/prompt/"
+)
 IP_HEADER_NAMES = (
     "X-Forwarded-For",
     "X-Real-IP",
@@ -1047,6 +1053,153 @@ def format_search_context(results):
         "بأرقام غير مؤرخة. اكتب الإجابة كاملة بالعربية حتى لو كانت النتائج بلغة أخرى."
     )
     return "\n".join(lines)
+
+
+class ImageGenerationError(RuntimeError):
+    pass
+
+
+_IMAGE_PATTERN = re.compile(
+    "صورة|صور|ارسم|رسم|رسمة|صمم|تصميم|لوحة|أيقونة|شعار|توليد صورة|"
+    r"\bimage\b|\bimages\b|\bpicture\b|\bphotos?\b|\bdraw\b|\bdrawing\b|"
+    r"\bdesign\b|\billustration\b|\bartwork\b|\blogo\b|"
+    r"\bgenerate\s+(?:an?\s+)?image\b|\bcreate\s+(?:an?\s+)?image\b",
+    re.IGNORECASE,
+)
+_IMAGE_PREFIXES = (
+    "ارسم لي",
+    "ارسم",
+    "صمم لي",
+    "صمم",
+    "أنشئ",
+    "ولّد",
+    "ولد",
+    "اصنع",
+    "أريد صورة لـ",
+    "أريد صورة",
+    "صورة لـ",
+    "صورة",
+    "generate an image of",
+    "generate image of",
+    "create an image of",
+    "create image of",
+    "draw me",
+    "draw",
+    "picture of",
+    "image of",
+)
+
+
+def wants_image(query):
+    text = " ".join(str(query or "").split())
+    return bool(text) and bool(_IMAGE_PATTERN.search(text))
+
+
+def build_image_prompt(query, location=None):
+    text = " ".join(str(query or "").split())
+    lowered = text.casefold()
+    for prefix in _IMAGE_PREFIXES:
+        if lowered.startswith(prefix.casefold()):
+            text = text[len(prefix) :].strip(" :،,.-")
+            break
+    description = text or "a clean, detailed illustration"
+    return (
+        f"{description}, highly detailed, coherent composition, "
+        "soft natural lighting, sharp focus, no text or watermark"
+    )
+
+
+def _openai_image(config, prompt):
+    try:
+        from openai import OpenAI
+    except ImportError:
+        raise ImageGenerationError(
+            "حزمة openai غير مثبتة؛ نفّذ: python -m pip install -r requirements.txt"
+        ) from None
+    try:
+        client = OpenAI(
+            api_key=config["api_key"],
+            base_url=config["base_url"],
+            timeout=IMAGE_TIMEOUT,
+        )
+        response = client.images.generate(
+            model=IMAGE_MODEL,
+            prompt=prompt,
+            n=1,
+            size="1024x1024",
+        )
+        item = response.data[0]
+        encoded = getattr(item, "b64_json", None)
+        if encoded:
+            return base64.b64decode(encoded), "image/png", config["provider"]
+        url = getattr(item, "url", None)
+        if url:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "MDL-Assistant/1.0"}
+            )
+            with urllib.request.urlopen(request, timeout=IMAGE_TIMEOUT) as result:
+                return (
+                    result.read(),
+                    result.headers.get_content_type() or "image/png",
+                    config["provider"],
+                )
+    except Exception as error:
+        raise ImageGenerationError(
+            f"تعذّر التوليد عبر {config['provider']}: {_api_error_text(error)}"
+        ) from error
+    raise ImageGenerationError("لم يُرجع مزوّد الصور بيانات صالحة.")
+
+
+def _pollinations_image(prompt):
+    query = urllib.parse.urlencode(
+        {
+            "width": 1024,
+            "height": 1024,
+            "seed": int(time.time()) % 1000000,
+            "nologo": "true",
+            "enhance": "true",
+        }
+    )
+    url = (
+        f"{POLLINATIONS_URL.rstrip('/')}/"
+        f"{urllib.parse.quote(prompt, safe='')}?{query}"
+    )
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "MDL-Assistant/1.0"}
+        )
+        with urllib.request.urlopen(request, timeout=IMAGE_TIMEOUT) as response:
+            data = response.read()
+            mime = response.headers.get_content_type() or "image/png"
+    except Exception as error:
+        raise ImageGenerationError(
+            f"تعذّر التوليد عبر الخدمة المجانية: {type(error).__name__}: {error}"
+        ) from error
+    if len(data) < 1024 or not mime.startswith("image/"):
+        raise ImageGenerationError("لم تُرجع خدمة الصور صورة صالحة.")
+    return data, mime, "Pollinations"
+
+
+def generate_image(prompt, location=None):
+    text = " ".join(str(prompt or "").split())
+    if not text:
+        raise ImageGenerationError("وصف الصورة فارغ؛ لم يُنشأ أي صورة.")
+    errors = []
+    config = cloud_config()
+    if config and config["provider"] == "OpenAI-compatible":
+        try:
+            data, mime, source = _openai_image(config, text)
+            return {"image": data, "mime": mime, "source": source, "prompt": text}
+        except ImageGenerationError as error:
+            errors.append(str(error))
+    else:
+        errors.append("لا يوجد مفتاح OpenAI لتوليد الصور؛ جرّبت الخدمة المجانية.")
+    try:
+        data, mime, source = _pollinations_image(text)
+        return {"image": data, "mime": mime, "source": source, "prompt": text}
+    except ImageGenerationError as error:
+        errors.append(str(error))
+    raise ImageGenerationError("تعذّر توليد الصورة: " + "؛ ".join(errors))
 
 
 def fetch_installed_models():
