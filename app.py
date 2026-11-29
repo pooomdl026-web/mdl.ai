@@ -13,6 +13,7 @@ from assistant import (
     is_cloud_configured,
     search_web,
     send_message,
+    verify_cloud_config,
 )
 
 st.set_page_config(
@@ -159,6 +160,11 @@ def model_catalog():
     return fetch_installed_models()
 
 
+@st.cache_data(ttl=300)
+def cloud_diagnostics():
+    return verify_cloud_config()
+
+
 def apply_preset():
     st.session_state["system_prompt"] = PRESETS[st.session_state["work_mode"]]
 
@@ -211,6 +217,11 @@ with st.sidebar:
 
         if use_cloud:
             st.caption(f"{cloud_provider_label()} API · {active_model}")
+            connection_ok, connection_details = cloud_diagnostics()
+            st.caption(
+                ("الاتصال سليم: " if connection_ok else "تحقق من الإعدادات: ")
+                + connection_details.splitlines()[0]
+            )
         elif fetch_error:
             st.warning(fetch_error)
         elif active_model in installed_models:
@@ -260,6 +271,7 @@ if user_input:
         else:
             search_context = format_search_context(found)
 
+    cloud_error = False
     with st.spinner("جاري التفكير..."):
         try:
             reply = send_message(
@@ -267,8 +279,19 @@ if user_input:
                 model=active_model,
                 search_context=search_context,
             )
+        except RuntimeError as error:
+            reply = f"تعذّر الحصول على الرد:\n\n{error}"
+            cloud_error = True
         except Exception as error:
-            reply = f"تعذّر الحصول على الرد: {error}"
+            reply = f"تعذّر الحصول على الرد: {type(error).__name__}: {error}"
+
+    if cloud_error and is_cloud_configured():
+        connection_ok, connection_details = cloud_diagnostics()
+        with st.expander("تشخيص الاتصال بالمزوّد السحابي"):
+            st.write(
+                ("الاتصال سليم: " if connection_ok else "يحتاج إصلاحاً: ")
+                + connection_details
+            )
 
     st.session_state.messages.append({"role": "assistant", "content": reply})
     with st.chat_message("assistant"):

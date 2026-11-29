@@ -1,6 +1,7 @@
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
@@ -37,6 +38,17 @@ OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
 GROQ_DEFAULT_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+
+
+def normalize_groq_base_url(value=None):
+    url = (value or GROQ_DEFAULT_BASE_URL).strip().rstrip("/")
+    if not url:
+        return GROQ_DEFAULT_BASE_URL
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host == "api.groq.com" or host.endswith(".groq.com"):
+        return GROQ_DEFAULT_BASE_URL
+    return url
+
 
 ARABIC_RULE = (
     "أجب دائماً بالعربية الفصحى الحديثة الواضحة والطبيعية، ولا تخلط اللغات "
@@ -225,20 +237,20 @@ def cloud_config():
         ("OPENAI_API_KEY",),
         (("openai", "api_key"), ("OPENAI_API_KEY",), ("openai_api_key",)),
     )
-    base_url = _config_value(
-        ("OPENAI_BASE_URL",),
-        (("openai", "base_url"), ("OPENAI_BASE_URL",), ("openai_base_url",)),
-    )
-    model = _config_value(
-        ("OPENAI_MODEL",),
-        (("openai", "model"), ("OPENAI_MODEL",), ("openai_model",)),
-    )
     if openai_key:
         return {
             "provider": "OpenAI-compatible",
             "api_key": openai_key,
-            "base_url": base_url or OPENAI_DEFAULT_BASE_URL,
-            "model": model or OPENAI_DEFAULT_MODEL,
+            "base_url": _config_value(
+                ("OPENAI_BASE_URL",),
+                (("openai", "base_url"), ("OPENAI_BASE_URL",), ("openai_base_url",)),
+            )
+            or OPENAI_DEFAULT_BASE_URL,
+            "model": _config_value(
+                ("OPENAI_MODEL",),
+                (("openai", "model"), ("OPENAI_MODEL",), ("openai_model",)),
+            )
+            or OPENAI_DEFAULT_MODEL,
         }
     groq_key = _config_value(
         ("GROQ_API_KEY",),
@@ -249,17 +261,16 @@ def cloud_config():
     return {
         "provider": "Groq",
         "api_key": groq_key,
-        "base_url": _config_value(
-            ("GROQ_BASE_URL",),
-            (("groq", "base_url"), ("GROQ_BASE_URL",)),
-        )
-        or base_url
-        or GROQ_DEFAULT_BASE_URL,
+        "base_url": normalize_groq_base_url(
+            _config_value(
+                ("GROQ_BASE_URL",),
+                (("groq", "base_url"), ("GROQ_BASE_URL",)),
+            )
+        ),
         "model": _config_value(
             ("GROQ_MODEL",),
             (("groq", "model"), ("GROQ_MODEL",)),
         )
-        or model
         or GROQ_DEFAULT_MODEL,
     }
 
@@ -333,26 +344,126 @@ def _send_local_message(messages, model, temperature, search_context):
     return data["message"]["content"]
 
 
+def _cloud_endpoint(config, operation):
+    path = "models" if operation == "models" else "chat/completions"
+    return f"{config['base_url'].rstrip('/')}/{path}"
+
+
+def _api_error_text(error):
+    body = getattr(error, "body", None)
+    message = ""
+    if isinstance(body, dict):
+        detail = body.get("error")
+        if isinstance(detail, dict):
+            message = str(detail.get("message") or "")
+        elif detail:
+            message = str(detail)
+    if not message:
+        message = str(getattr(error, "message", None) or error)
+    return " ".join(str(message).split())
+
+
+def _cloud_error_hint(error, config, requested_model):
+    status = getattr(error, "status_code", None)
+    error_type = type(error).__name__
+    if status == 401 or error_type == "AuthenticationError":
+        return (
+            "المفتاح غير صالح أو منتهي الصلاحية؛ تحقق من GROQ_API_KEY "
+            "أو من groq.api_key في أسرار Streamlit."
+        )
+    if status == 403 or error_type == "PermissionDeniedError":
+        return "المفتاح لا يملك صلاحية هذا الطلب أو أن حساب Groq مقيّد."
+    if status == 404 or error_type == "NotFoundError":
+        return (
+            f"الموديل «{requested_model}» غير موجود أو غير متاح لحسابك، "
+            "أو أن الرابط لا يشير إلى Groq. "
+            "الرابط الصحيح: https://api.groq.com/openai/v1 "
+            "وقائمة الموديلات: https://console.groq.com/docs/models. "
+            "جرّب GROQ_MODEL=llama-3.3-70b-versatile"
+        )
+    if status == 429 or error_type == "RateLimitError":
+        return "تجاوزت حد الطلبات أو الرصيد المتاح؛ راجع حدود حساب Groq."
+    if status == 400 or error_type == "BadRequestError":
+        return "الطلب مرفوض من Groq؛ راجع الموديل وصياغة الرسائل والمعاملات."
+    if error_type in ("APIConnectionError", "APITimeoutError"):
+        return "تعذّر الوصول إلى الخادم؛ تحقق من الشبكة ومن صحة الرابط."
+    if error_type == "ImportError":
+        return "ثبّت المتطلبات: python -m pip install -r requirements.txt"
+    return "راجع المفتاح والرابط واسم الموديل، أو أعد المحاولة لاحقاً."
+
+
+def _format_cloud_error(error, config, requested_model, operation="chat"):
+    error_type = type(error).__name__
+    status = getattr(error, "status_code", None)
+    status_text = f"، HTTP {status}" if status else ""
+    action = "طلب الموديلات" if operation == "models" else "طلب المحادثة"
+    lines = [
+        f"{config['provider']} API: فشل {action} ({error_type}{status_text}).",
+        f"ما أرسله الخادم: {_api_error_text(error)}",
+        f"الرابط: {_cloud_endpoint(config, operation)}",
+    ]
+    if operation == "chat":
+        lines.append(f"الموديل المطلوب: {requested_model}")
+    lines.append(f"السبب المحتمل: {_cloud_error_hint(error, config, requested_model)}")
+    return "\n".join(lines)
+
+
 def _send_cloud_message(config, messages, model, temperature, search_context):
     try:
         from openai import OpenAI
     except ImportError:
         raise RuntimeError(
-            "Cloud mode needs the openai package; install requirements.txt"
+            "الوضع السحابي يحتاج حزمة openai؛ نفّذ: "
+            "python -m pip install -r requirements.txt"
         ) from None
+    requested_model = model or config["model"]
     try:
         client = OpenAI(api_key=config["api_key"], base_url=config["base_url"])
         response = client.chat.completions.create(
-            model=model or config["model"],
+            model=requested_model,
             messages=with_language_guard(messages, search_context),
             temperature=temperature,
         )
     except Exception as error:
-        raise RuntimeError(
-            f"Cloud API request failed ({type(error).__name__}). "
-            "Check the API key, endpoint, and model name."
-        ) from None
+        detail = _format_cloud_error(error, config, requested_model, "chat")
+        raise RuntimeError(detail) from error
     return response.choices[0].message.content or ""
+
+
+def verify_cloud_config():
+    config = cloud_config()
+    if config is None:
+        return False, "لا يوجد مزوّد سحابي مُعدّ؛ يُستخدم النموذج المحلي."
+    try:
+        from openai import OpenAI
+    except ImportError:
+        return False, (
+            "الوضع السحابي يحتاج حزمة openai؛ نفّذ: "
+            "python -m pip install -r requirements.txt"
+        )
+    requested_model = config["model"]
+    try:
+        client = OpenAI(api_key=config["api_key"], base_url=config["base_url"])
+        data = client.models.list().data
+        ids = sorted(str(item.id) for item in data if getattr(item, "id", None))
+    except Exception as error:
+        return False, _format_cloud_error(error, config, requested_model, "models")
+    if not ids:
+        return False, f"لم يُرجع {config['base_url']} أي موديلات."
+    if requested_model in ids:
+        return True, f"الرابط يعمل والموديل {requested_model} متاح."
+    lowered = requested_model.lower()
+    close = [item for item in ids if item.lower().startswith(lowered)]
+    if close:
+        return False, (
+            f"الرابط يعمل لكن الاسم «{requested_model}» غير مطابق تماماً؛ "
+            f"الأقرب: {', '.join(close[:5])}."
+        )
+    sample = ", ".join(ids[:12])
+    return False, (
+        f"الرابط يعمل لكن الموديل «{requested_model}» غير متاح. "
+        f"الموديلات المتاحة: {sample}{' ...' if len(ids) > 12 else ''}"
+    )
 
 
 def main():
